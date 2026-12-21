@@ -11,10 +11,20 @@ OS_RAW="$(uname -s)"
 ARCH_RAW="$(uname -m)"
 WANT="${1:-all}"
 
+# 版本兜底：在线查询失败时用这里写死的版本，避免整步失败
+FALLBACK_XRAY="${XRAY_TAG:-v26.11.9}"
+FALLBACK_SINGBOX="${SINGBOX_TAG:-v1.14.10}"
+
 api_latest() { # $1=repo
-  local json
-  json="$(curl -fsSL --retry 3 "https://api.github.com/repos/$1/releases/latest")" || return 1
-  printf '%s' "$json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p'
+  # 走 releases/latest 的 302 跳转取 tag，不调用 api.github.com：
+  # Actions runner 出口 IP 共享，匿名 API 只有 60 次/小时，经常 403 限流。
+  local loc
+  loc="$(curl -sSI -o /dev/null -w '%{redirect_url}' --retry 3 \
+    "https://github.com/$1/releases/latest" 2>/dev/null | tr -d '\r')" || return 1
+  case "$loc" in
+    */tag/*) printf '%s' "${loc##*/tag/}" ;;
+    *) return 1 ;;
+  esac
 }
 
 install_xray() {
@@ -30,8 +40,12 @@ install_xray() {
     *) echo "!! 不支持的架构: $ARCH_RAW"; return 1 ;;
   esac
   asset="Xray-${os}-${arch}.zip"
-  tag="$(api_latest XTLS/Xray-core)"
-  [ -z "$tag" ] && { echo "!! 获取 Xray 版本失败"; return 1; }
+  # 注意 || true：否则赋值失败会被 set -e 直接中断，连下面的提示都打不出来
+  tag="${XRAY_TAG:-$(api_latest XTLS/Xray-core || true)}"
+  if [ -z "$tag" ]; then
+    tag="$FALLBACK_XRAY"
+    echo "!! 获取 Xray 最新版本失败，回退到 ${tag}"
+  fi
   echo "==> 下载 Xray ${tag} (${asset})"
   tmp="$(mktemp -d)"
   curl -fL --retry 3 -o "$tmp/xray.zip" "https://github.com/XTLS/Xray-core/releases/download/${tag}/${asset}"
@@ -54,8 +68,11 @@ install_singbox() {
     x86_64|amd64)  arch="amd64" ;;
     *) echo "!! 不支持的架构: $ARCH_RAW"; return 1 ;;
   esac
-  tag="$(api_latest SagerNet/sing-box)"
-  [ -z "$tag" ] && { echo "!! 获取 sing-box 版本失败"; return 1; }
+  tag="${SINGBOX_TAG:-$(api_latest SagerNet/sing-box || true)}"
+  if [ -z "$tag" ]; then
+    tag="$FALLBACK_SINGBOX"
+    echo "!! 获取 sing-box 最新版本失败，回退到 ${tag}"
+  fi
   local ver="${tag#v}"
   asset="sing-box-${ver}-${os}-${arch}.tar.gz"
   echo "==> 下载 sing-box ${tag} (${asset})"
